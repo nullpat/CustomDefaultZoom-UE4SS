@@ -6,9 +6,6 @@ local PAGE_LOCAL, PAGE_WORLD = 0, 1
 local HOOK_WIDGET_FOCUS = "/Game/UI/Original/GameMenuLayer/Map/WBP_Modern_MapWidget.WBP_Modern_MapWidget_C:OnFocus"
 local HOOK_MENU_ACTIVATED = "/Game/UI/Original/GameMenuLayer/Map/WBP_Modern_MapQuestMenu.WBP_Modern_MapQuestMenu_C:BP_OnActivated"
 local HOOK_FADE_TO_GAME = "/Script/Altar.VLevelChangeData:OnFadeToGameBeginEventReceived"
-local HOOK_DRAG_START = "/Script/Altar.VModern_NavigableMapWidget:StartMouseDrag"
-local HOOK_SET_ZOOM = "/Script/Altar.VModern_NavigableMapWidget:SetMapZoom"
-local HOOK_SET_ZOOM_SMOOTH = "/Script/Altar.VModern_NavigableMapWidget:SetMapZoomSmooth"
 
 local config = require("config")
 local TARGET_ZOOM = math.max(0.5, math.min(1.5, config.mapZoom))
@@ -18,8 +15,6 @@ local DEBUG = (config.debug == 1 or config.debug == true)
 
 local hooked = false
 local defaultDragX, defaultDragY
-local restoreX, restoreY
-local needsRestore = false
 local shouldApplyZoom = false
 local zoomSeq = 0
 
@@ -28,7 +23,6 @@ local cachedPM = nil
 local cachedVM = nil
 local activeMenu = nil
 local pendingPage = nil
-
 local heldKey = nil
 
 local function log(msg)
@@ -81,7 +75,6 @@ local function resetState(clearPC)
     activeMenu = nil
     pendingPage = nil
     heldKey = nil
-    needsRestore = false
     shouldApplyZoom = false
     zoomSeq = zoomSeq + 1
 end
@@ -199,7 +192,6 @@ end
 
 local function closeMap(reason, slot)
     shouldApplyZoom = false
-    needsRestore = false
     zoomSeq = zoomSeq + 1
     local pm = getPM()
     if not isValid(pm) then return end
@@ -208,38 +200,49 @@ local function closeMap(reason, slot)
     log(("%s (%s) CloseMenu done ok=%s"):format(reason, slot.name, tostring(ok)))
 end
 
-local function restoreDragOffset(ctx, reason)
-    if not needsRestore then return end
-    local w = unwrap(ctx)
-    if not isValid(w) then return end
-    local full = safeFullName(w)
-    if not full or not full:find("WorldMapPage", 1, true) then return end
-    local okValid, valid = callFn(w, "GetIsPaintSpaceGeometryValid")
-    if not (okValid and valid == true) then return end
-
-    needsRestore = false
-    pcall(function()
-        w.AdditionalDragOffset = { X = restoreX, Y = restoreY }
+local function scheduleRestoreDrag(widget, seq, restoreX, restoreY)
+    local dispatched = false
+    LoopAsync(100, function()
+        if dispatched or seq ~= zoomSeq then return true end
+        dispatched = true
+        ExecuteInGameThread(function()
+            if seq ~= zoomSeq or not isValid(widget) then return end
+            pcall(function()
+                widget.AdditionalDragOffset = { X = restoreX, Y = restoreY }
+            end)
+            if DEBUG then
+                local okP, pos = pcall(function() return widget.CachedMapSlot:GetPosition() end)
+                local okA, alg = pcall(function() return widget.CachedMapSlot:GetAlignment() end)
+                local okZ, curZ = callFn(widget, "GetCurrentZoomValue")
+                log(("[RESTORE +100ms] zoom=%.3f drag=(%.1f,%.1f) pos=(%.1f,%.1f) align=(%.4f,%.4f)"):format(
+                    okZ and curZ or -1, restoreX, restoreY,
+                    okP and pos and pos.X or -1, okP and pos and pos.Y or -1,
+                    okA and alg and alg.X or -1, okA and alg and alg.Y or -1))
+            end
+        end)
+        return true
     end)
-    log(("%s restored dragOffset=(%.1f,%.1f)"):format(reason, restoreX, restoreY))
 end
 
-local function onMenuActivated(ctx)
-    local qm = unwrap(ctx)
-    if not isValid(qm) then return end
-    activeMenu = qm
-    zoomSeq = zoomSeq + 1
-    local page = pendingPage
-    pendingPage = nil
-    local cur = getCurrentMapPage()
-    if page == nil then
-        shouldApplyZoom = (cur ~= PAGE_LOCAL)
-        log(("MenuActivated curPage=%s (not opened by map key, leaving unchanged)"):format(tostring(cur)))
-        return
+local function writeCentering(widget, slider, slot, stage, dragX, dragY, alignX, alignY)
+    local okApply, errApply = pcall(function()
+        widget.AdditionalDragOffset = { X = dragX, Y = dragY }
+        slider:SetValue(TARGET_ZOOM)
+        slot:SetPosition({ X = 0, Y = 0 })
+        slot:SetAlignment({ X = alignX, Y = alignY })
+    end)
+    if not okApply then
+        log(("[CENTER %s] FAILED: %s"):format(stage, tostring(errApply)))
+        return false
     end
-    shouldApplyZoom = (page == PAGE_WORLD)
-    log(("MenuActivated targetPage=%d curPage=%s"):format(page, tostring(cur)))
-    switchPage(qm, page, "MenuActivated")
+    if DEBUG then
+        local okSl, slV = callFn(slider, "GetValue")
+        local okZ, curZ = callFn(widget, "GetCurrentZoomValue")
+        log(("[CENTER %s] zoom=%.3f slider=%s drag=(%.1f,%.1f) align=(%.4f,%.4f)"):format(
+            stage, okZ and curZ or -1, okSl and string.format("%.3f", slV) or "err",
+            dragX, dragY, alignX, alignY))
+    end
+    return true
 end
 
 local function applyZoom(widget, px, py)
@@ -266,34 +269,68 @@ local function applyZoom(widget, px, py)
 
     local dragX = REF_HALF_W - math.min(px * TARGET_ZOOM, (ow - px) * TARGET_ZOOM)
     local dragY = REF_HALF_H - math.min(py * TARGET_ZOOM, (oh - py) * TARGET_ZOOM)
-    restoreX = math.max(defaultDragX, dragX)
-    restoreY = math.max(defaultDragY, dragY)
-    needsRestore = true
+    local restoreX = math.max(defaultDragX, dragX)
+    local restoreY = math.max(defaultDragY, dragY)
+    local alignX, alignY = px / ow, py / oh
 
-    local okApply, errApply = pcall(function()
-        widget.AdditionalDragOffset = { X = dragX, Y = dragY }
-        slider:SetValue(TARGET_ZOOM)
-        if DEBUG then
-            local okSliderValue, sliderValue = callFn(slider, "GetValue")
-            log(("Slider value immediately after SetValue: ok=%s value=%s"):format(
-                tostring(okSliderValue), tostring(sliderValue)))
-            if okSliderValue and type(sliderValue) == "number"
-                and math.abs(sliderValue - TARGET_ZOOM) > 0.01 then
-                log(("MISMATCH: slider=%s expected=%.2f"):format(tostring(sliderValue), TARGET_ZOOM))
-            end
-        end
-        slot:SetPosition({ X = 0, Y = 0 })
-        slot:SetAlignment({ X = px / ow, Y = py / oh })
-    end)
-    if not okApply then
-        log(("FOCUS zoom apply failed: %s"):format(tostring(errApply)))
+    if not writeCentering(widget, slider, slot, "Immediate", dragX, dragY, alignX, alignY) then return end
+    shouldApplyZoom = false
+    local seq = zoomSeq
+
+    local okValid, valid = callFn(widget, "GetIsPaintSpaceGeometryValid")
+    if okValid and valid == true then
+        scheduleRestoreDrag(widget, seq, restoreX, restoreY)
         return
     end
 
-    shouldApplyZoom = false
+    local tries = 0
+    local busy = false
+    local geomDone = false
+    LoopAsync(16, function()
+        if geomDone or seq ~= zoomSeq then return true end
+        if busy then return false end
+        busy = true
+        ExecuteInGameThread(function()
+            if geomDone or seq ~= zoomSeq or not isValid(widget) then
+                geomDone = true
+                busy = false
+                return
+            end
+            local okV, v = callFn(widget, "GetIsPaintSpaceGeometryValid")
+            if okV and v == true then
+                geomDone = true
+                writeCentering(widget, slider, slot, "GeomValid", dragX, dragY, alignX, alignY)
+                scheduleRestoreDrag(widget, seq, restoreX, restoreY)
+                busy = false
+                return
+            end
+            tries = tries + 1
+            if tries >= 180 then
+                geomDone = true
+                log("[CENTER GeomValid] FAILED: timeout")
+            end
+            busy = false
+        end)
+        return geomDone
+    end)
+end
 
-    log(("OPEN zoom=%.2f P=(%.1f,%.1f) drag=(%.1f,%.1f) restore=(%.1f,%.1f)"):format(
-        TARGET_ZOOM, px, py, dragX, dragY, restoreX, restoreY))
+local function onMenuActivated(ctx)
+    local qm = unwrap(ctx)
+    if not isValid(qm) then return end
+    activeMenu = qm
+    zoomSeq = zoomSeq + 1
+    local page = pendingPage
+    pendingPage = nil
+    local cur = getCurrentMapPage()
+    if page == nil then
+        shouldApplyZoom = (cur ~= PAGE_LOCAL)
+        log(("MenuActivated curPage=%s (not opened by map key, leaving unchanged)"):format(tostring(cur)))
+        return
+    end
+    shouldApplyZoom = (page == PAGE_WORLD)
+    log(("MenuActivated targetPage=%d curPage=%s"):format(page, tostring(cur)))
+    switchPage(qm, page, "MenuActivated")
 end
 
 local function onMapFocus(context)
@@ -321,12 +358,16 @@ local function onMapFocus(context)
     log("WorldMapPage focused with P=(0.0,0.0); waiting for PlayerIcon")
     local seq = zoomSeq
     local tries = 0
+    local busy = false
     local done = false
     LoopAsync(16, function()
         if done or seq ~= zoomSeq or not shouldApplyZoom then return true end
+        if busy then return false end
+        busy = true
         ExecuteInGameThread(function()
             if done or seq ~= zoomSeq or not shouldApplyZoom or not isValid(widget) or not mapOpenState() then
                 done = true
+                busy = false
                 return
             end
             local wx, wy
@@ -337,14 +378,16 @@ local function onMapFocus(context)
             if wx and wy and (wx ~= 0 or wy ~= 0) then
                 done = true
                 applyZoom(widget, wx, wy)
+                busy = false
                 return
             end
             tries = tries + 1
-            if tries >= 20 then
+            if tries >= 60 then
                 done = true
                 shouldApplyZoom = false
                 log("OPEN aborted: PlayerIcon stayed (0.0,0.0)")
             end
+            busy = false
         end)
         return done
     end)
@@ -453,10 +496,7 @@ LoopAsync(500, function()
         local okFocus = pcall(RegisterHook, HOOK_WIDGET_FOCUS, function(ctx) onMapFocus(ctx) end)
         pcall(RegisterHook, HOOK_MENU_ACTIVATED, function(ctx) onMenuActivated(ctx) end)
         pcall(RegisterHook, HOOK_FADE_TO_GAME, function() resetState(true) end)
-        pcall(RegisterHook, HOOK_DRAG_START, function(ctx) restoreDragOffset(ctx, "StartMouseDrag") end)
-        pcall(RegisterHook, HOOK_SET_ZOOM, function(ctx) restoreDragOffset(ctx, "SetMapZoom") end)
-        pcall(RegisterHook, HOOK_SET_ZOOM_SMOOTH, function(ctx) restoreDragOffset(ctx, "SetMapZoomSmooth") end)
-        unbindAllMapKeys("v1.0")
+        unbindAllMapKeys("v1.01")
         startKeyPolling()
         log(okFocus and ("loaded (zoom=%.2f, longPress=%dms)"):format(TARGET_ZOOM, LONG_PRESS_MS) or "FAILED OnFocus hook")
     end
