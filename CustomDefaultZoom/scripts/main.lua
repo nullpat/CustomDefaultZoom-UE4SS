@@ -1,20 +1,28 @@
 local TAG = "[CustomDefaultZoom] "
-local REF_HALF_W, REF_HALF_H = 960, 540
+local SCREEN_CENTER_X, SCREEN_CENTER_Y = 960, 540
 local PLAYER_PAGE_MAP = 3
 local PAGE_LOCAL, PAGE_WORLD = 0, 1
+
+local WORLD_TO_MAP_SCALE_X, WORLD_TO_MAP_OFFSET_X = -0.0435288686, 2113.867433
+local WORLD_TO_MAP_SCALE_Y, WORLD_TO_MAP_OFFSET_Y = -0.0523509884, 1735.334568
 
 local HOOK_WIDGET_FOCUS = "/Game/UI/Original/GameMenuLayer/Map/WBP_Modern_MapWidget.WBP_Modern_MapWidget_C:OnFocus"
 local HOOK_MENU_ACTIVATED = "/Game/UI/Original/GameMenuLayer/Map/WBP_Modern_MapQuestMenu.WBP_Modern_MapQuestMenu_C:BP_OnActivated"
 local HOOK_FADE_TO_GAME = "/Script/Altar.VLevelChangeData:OnFadeToGameBeginEventReceived"
 
 local config = require("config")
-local TARGET_ZOOM = math.max(0.5, math.min(1.5, config.mapZoom))
+local TARGET_ZOOM = math.max(0.5, math.min(1.5, config.TARGET_ZOOM))
 local DEFAULT_LOCAL = (TARGET_ZOOM >= 1.5)
-local LONG_PRESS_MS = math.max(150, math.min(1500, config.longPressMs))
-local DEBUG = (config.debug == 1 or config.debug == true)
+local LONG_PRESS_MS = math.max(50, math.min(1500, config.LONG_PRESS_MS))
+local DEBUG = (config.DEBUG == 1 or config.DEBUG == true)
 
-local hooked = false
-local defaultDragX, defaultDragY
+local isFocusHooked = false
+local isMenuHooked = false
+local isFadeHooked = false
+local isWatcherStarted = false
+local needsWorldPos = true
+
+local defaultDragAllowanceX, defaultDragAllowanceY
 local shouldApplyZoom = false
 local zoomSeq = 0
 
@@ -24,6 +32,11 @@ local cachedVM = nil
 local activeMenu = nil
 local pendingPage = nil
 local heldKey = nil
+local ignoreUntilRelease = false
+
+local modIMC = nil
+local modMapIA = nil
+local boundKeys = {}
 
 local function log(msg)
     if not DEBUG then return end
@@ -32,17 +45,16 @@ end
 
 local function isValid(obj)
     if obj == nil then return false end
-    local ok, res = pcall(obj.IsValid, obj)
+    local ok, res = pcall(function() return obj:IsValid() end)
     return ok and res == true
 end
 
 local function unwrap(val)
     if val == nil then return nil end
-    local kind
-    pcall(function() kind = val:type() end)
-    if kind == "RemoteUnrealParam" or kind == "LocalUnrealParam" then
-        local ok, res = pcall(function() return val:get() end)
-        if ok then return res end
+    local ok, kind = pcall(function() return val:type() end)
+    if ok and (kind == "RemoteUnrealParam" or kind == "LocalUnrealParam") then
+        local ok2, res = pcall(function() return val:get() end)
+        if ok2 then return res end
         return nil
     end
     return val
@@ -51,6 +63,13 @@ end
 local function safeFullName(obj)
     if obj == nil then return nil end
     local ok, res = pcall(function() return obj:GetFullName() end)
+    if ok and type(res) == "string" then return res end
+    return nil
+end
+
+local function safeFName(obj)
+    if obj == nil then return nil end
+    local ok, res = pcall(function() return obj:GetFName():ToString() end)
     if ok and type(res) == "string" then return res end
     return nil
 end
@@ -75,8 +94,10 @@ local function resetState(clearPC)
     activeMenu = nil
     pendingPage = nil
     heldKey = nil
+    ignoreUntilRelease = false
     shouldApplyZoom = false
     zoomSeq = zoomSeq + 1
+    needsWorldPos = true
 end
 
 local function getPC()
@@ -111,56 +132,94 @@ local function findByFullName(className, needle)
     return nil
 end
 
-local function unbindAllMapKeys(reason)
-    local imc = findByFullName("InputMappingContext", "IMC_Game_Default")
-    local ia = findByFullName("InputAction", "IA_Game_Default_OpenMapMenu")
+local function setupModIMC()
+    local vanillaIMC = findByFullName("InputMappingContext", "IMC_Game_Default")
+    local mapIA = findByFullName("InputAction", "IA_Game_Default_OpenMapMenu")
     local subsys = FindFirstOf("EnhancedInputLocalPlayerSubsystem")
-    if not (isValid(imc) and isValid(ia) and isValid(subsys)) then
-        print((TAG .. "%s unbind FAILED: missing imc/ia/subsys\n"):format(reason))
+    if not (isValid(vanillaIMC) and isValid(mapIA) and isValid(subsys)) then
+        log("setupModIMC failed: missing IMC_Game_Default / IA_Game_Default_OpenMapMenu / subsystem")
         return false
     end
 
-    local iaFull = safeFullName(ia)
-    local toUnmap = {}
+    local iaFull = safeFullName(mapIA)
+    local discovered = {}
     local seen = {}
-
     pcall(function()
-        imc.Mappings:ForEach(function(_, elem)
+        vanillaIMC.Mappings:ForEach(function(_, elem)
             local mapping = elem:get()
             local action = mapping.Action
             if isValid(action) and safeFullName(action) == iaFull then
                 local kName = mapping.Key.KeyName:ToString()
                 if kName and kName ~= "" and kName ~= "None" and not seen[kName] then
                     seen[kName] = true
-                    table.insert(toUnmap, kName)
+                    table.insert(discovered, kName)
                 end
             end
         end)
     end)
 
-    local results = {}
-    local unmapped = 0
-    for _, kName in ipairs(toUnmap) do
-        local okUnmap = callFn(imc, "UnmapKey", ia, { KeyName = FName(kName, 1) })
-        if okUnmap then unmapped = unmapped + 1 end
-        table.insert(results, ("%s=%s"):format(kName, tostring(okUnmap)))
+    if #discovered == 0 then
+        log("setupModIMC failed: no keys mapped to IA_Game_Default_OpenMapMenu")
+        return false
     end
 
-    local okRebuild, errRebuild = callFn(subsys, "RequestRebuildControlMappings", {}, 1)
-    print((TAG .. "%s unbind %s [%s] rebuild=%s%s\n"):format(
-        reason, unmapped > 0 and "ok" or "FAILED (no key unmapped)", table.concat(results, ", "),
-        tostring(okRebuild), okRebuild and "" or (" " .. tostring(errRebuild))))
-    return unmapped > 0
+    local imcClass = StaticFindObject("/Script/EnhancedInput.InputMappingContext")
+    local iaClass = StaticFindObject("/Script/EnhancedInput.InputAction")
+    if not (isValid(imcClass) and isValid(iaClass)) then
+        log("setupModIMC failed: EnhancedInput classes not found")
+        return false
+    end
+
+    if not isValid(modMapIA) then
+        modMapIA = StaticConstructObject(iaClass, subsys, FName("IA_CustomDefaultZoom_Map", 1))
+    end
+    if not isValid(modIMC) then
+        modIMC = StaticConstructObject(imcClass, subsys, FName("IMC_CustomDefaultZoom", 1))
+    else
+        callFn(subsys, "RemoveMappingContext", modIMC)
+        callFn(modIMC, "UnmapAll")
+    end
+
+    if not (isValid(modMapIA) and isValid(modIMC)) then
+        log("setupModIMC failed: StaticConstructObject failed")
+        return false
+    end
+
+    boundKeys = {}
+    for _, kName in ipairs(discovered) do
+        local fkey = { KeyName = FName(kName, 1) }
+        callFn(modIMC, "MapKey", modMapIA, fkey)
+        table.insert(boundKeys, { fkey = fkey, name = kName, prevDown = false })
+    end
+    log("Bound keys: " .. table.concat(discovered, ", "))
+
+    callFn(subsys, "AddMappingContext", modIMC, 100, {
+        bIgnoreAllPressedKeysUntilRelease = true,
+    })
+    callFn(subsys, "RequestRebuildControlMappings", {}, 1)
+    return true
 end
 
-local function mapOpenState()
+local function isKeyDown(pc, keyEntry)
+    local okDown, isDown = pcall(pc.IsInputKeyDown, pc, keyEntry.fkey)
+    return okDown and isDown == true
+end
+
+local function isAnyBoundKeyDown(pc)
+    for i = 1, #boundKeys do
+        if isKeyDown(pc, boundKeys[i]) then return true end
+    end
+    return false
+end
+
+local function isMapOpen()
     local pm = getPM()
-    if not isValid(pm) then return false, nil end
+    if not isValid(pm) then return false end
     local okV, vm = callFn(pm, "GetViewModelRef")
-    if not okV or not isValid(vm) then return false, pm end
+    if not okV or not isValid(vm) then return false end
     local okVis, vis = callFn(vm, "IsVisible")
     local okPg, page = callFn(vm, "GetCurrentPage")
-    return (okVis and vis == true) and (okPg and page == PLAYER_PAGE_MAP), pm
+    return (okVis and vis == true) and (okPg and page == PLAYER_PAGE_MAP)
 end
 
 local function getCurrentMapPage()
@@ -171,14 +230,15 @@ local function getCurrentMapPage()
     return nil
 end
 
-local function switchPage(qm, page, reason)
+local function switchPage(questMenu, page)
     if page == PAGE_LOCAL then shouldApplyZoom = false end
-    if not isValid(qm) then return end
+    if not isValid(questMenu) then return end
     local cur = getCurrentMapPage()
-    if cur == page and reason ~= "MenuActivated" then return end
-    local ok, err = callFn(qm, "RequestSwitchPage", page)
-    log(("%s: RequestSwitchPage(%d) from %s ok=%s%s"):format(
-        reason, page, tostring(cur), tostring(ok), ok and "" or (" " .. tostring(err))))
+    if cur == page then return end
+    local ok = callFn(questMenu, "RequestSwitchPage", page)
+    if ok then
+        log(("Switched page=%d"):format(page))
+    end
 end
 
 local function openMap(page, reason)
@@ -187,99 +247,157 @@ local function openMap(page, reason)
     pendingPage = page
     local okOpen = callFn(pc, "OpenMapMenuInput_Pressed")
     if not okOpen then pendingPage = nil end
-    log(("%s -> OpenMapMenuInput_Pressed ok=%s (targetPage=%d)"):format(reason, tostring(okOpen), page))
+    log(reason)
 end
 
-local function closeMap(reason, slot)
+local function closeMap()
     shouldApplyZoom = false
     zoomSeq = zoomSeq + 1
     local pm = getPM()
     if not isValid(pm) then return end
-    log(("%s (%s) CloseMenu start"):format(reason, slot.name))
-    local ok = callFn(pm, "CloseMenu")
-    log(("%s (%s) CloseMenu done ok=%s"):format(reason, slot.name, tostring(ok)))
+    log("TapClose")
+    callFn(pm, "CloseMenu")
 end
 
-local function scheduleRestoreDrag(widget, seq, restoreX, restoreY)
-    local dispatched = false
-    LoopAsync(100, function()
-        if dispatched or seq ~= zoomSeq then return true end
-        dispatched = true
-        ExecuteInGameThread(function()
-            if seq ~= zoomSeq or not isValid(widget) then return end
-            pcall(function()
-                widget.AdditionalDragOffset = { X = restoreX, Y = restoreY }
-            end)
-            if DEBUG then
-                local okP, pos = pcall(function() return widget.CachedMapSlot:GetPosition() end)
-                local okA, alg = pcall(function() return widget.CachedMapSlot:GetAlignment() end)
-                local okZ, curZ = callFn(widget, "GetCurrentZoomValue")
-                log(("[RESTORE +100ms] zoom=%.3f drag=(%.1f,%.1f) pos=(%.1f,%.1f) align=(%.4f,%.4f)"):format(
-                    okZ and curZ or -1, restoreX, restoreY,
-                    okP and pos and pos.X or -1, okP and pos and pos.Y or -1,
-                    okA and alg and alg.X or -1, okA and alg and alg.Y or -1))
+local function getSliderZoom(slider)
+    if not isValid(slider) then return nil end
+    local inner = prop(slider, "Slider")
+    if not isValid(inner) then return nil end
+    local okSl, slVal = callFn(inner, "GetValue")
+    if okSl and type(slVal) == "number" then return slVal end
+    return nil
+end
+
+local function getSlotAlignment(mapSlot)
+    if not isValid(mapSlot) then return nil, nil end
+    local ax, ay
+    pcall(function()
+        local alg = mapSlot:GetAlignment()
+        if alg and alg.X and alg.Y then
+            ax, ay = alg.X, alg.Y
+        end
+    end)
+    return ax, ay
+end
+
+local function snapshotState(widget, slider, mapSlot, includeDrag)
+    if not DEBUG or not isValid(widget) then return nil end
+
+    local slVal = getSliderZoom(slider)
+    local zoomStr = slVal and ("%.2f"):format(slVal) or "?"
+
+    local ax, ay = getSlotAlignment(mapSlot)
+    local algStr = (ax and ay) and ("%.4f,%.4f"):format(ax, ay) or "?,?"
+
+    if includeDrag then
+        local dragStr = "?,?"
+        local dragAllowance = prop(widget, "AdditionalDragOffset")
+        if dragAllowance and dragAllowance.X and dragAllowance.Y then
+            dragStr = ("%.2f,%.2f"):format(dragAllowance.X, dragAllowance.Y)
+        end
+        return ("zoom=%s alg=%s drag=%s"):format(zoomStr, algStr, dragStr)
+    end
+    return ("zoom=%s alg=%s"):format(zoomStr, algStr)
+end
+
+local function logCenterDiff(widget, stage, beforeStr, wroteStr, posSrc)
+    if not DEBUG or not isValid(widget) then return end
+
+    local iconStr = "?,?"
+    local pIcon = prop(widget, "PlayerIcon")
+    if isValid(pIcon) then
+        pcall(function()
+            local pos = pIcon.Position
+            if pos and pos.X and pos.Y then
+                iconStr = ("%.2f,%.2f"):format(pos.X, pos.Y)
             end
         end)
-        return true
+    end
+
+    log(("[%s] src=%s icon=%s before=(%s) wrote=(%s)"):format(
+        stage, tostring(posSrc or "?"), iconStr, tostring(beforeStr or "?"), wroteStr))
+end
+
+local function scheduleRestoreDrag(widget, slider, mapSlot, seq, restoreDragAllowanceX, restoreDragAllowanceY, posSrc)
+    ExecuteWithDelay(100, function()
+        if seq ~= zoomSeq or not isValid(widget) then return end
+        local beforeStr = snapshotState(widget, slider, mapSlot, true)
+        pcall(function()
+            widget.AdditionalDragOffset = { X = restoreDragAllowanceX, Y = restoreDragAllowanceY }
+        end)
+        local wroteStr = ("drag=%.2f,%.2f"):format(restoreDragAllowanceX, restoreDragAllowanceY)
+        logCenterDiff(widget, "RESTORE", beforeStr, wroteStr, posSrc)
     end)
 end
 
-local function writeCentering(widget, slider, slot, stage, dragX, dragY, alignX, alignY)
+local function applyZoomAndCenter(widget, slider, mapSlot, stage, dragAllowanceX, dragAllowanceY, alignX, alignY, px, py, posSrc)
+    local beforeStr = snapshotState(widget, slider, mapSlot, false)
     local okApply, errApply = pcall(function()
-        widget.AdditionalDragOffset = { X = dragX, Y = dragY }
+        widget.AdditionalDragOffset = { X = dragAllowanceX, Y = dragAllowanceY }
         slider:SetValue(TARGET_ZOOM)
-        slot:SetPosition({ X = 0, Y = 0 })
-        slot:SetAlignment({ X = alignX, Y = alignY })
+        mapSlot:SetPosition({ X = 0, Y = 0 })
+        mapSlot:SetAlignment({ X = alignX, Y = alignY })
     end)
     if not okApply then
         log(("[CENTER %s] FAILED: %s"):format(stage, tostring(errApply)))
         return false
     end
-    if DEBUG then
-        local okSl, slV = callFn(slider, "GetValue")
-        local okZ, curZ = callFn(widget, "GetCurrentZoomValue")
-        log(("[CENTER %s] zoom=%.3f slider=%s drag=(%.1f,%.1f) align=(%.4f,%.4f)"):format(
-            stage, okZ and curZ or -1, okSl and string.format("%.3f", slV) or "err",
-            dragX, dragY, alignX, alignY))
-    end
+    local wroteStr = ("zoom=%.2f alg=%.4f,%.4f pos=%.2f,%.2f"):format(
+        TARGET_ZOOM, alignX, alignY, px, py)
+    logCenterDiff(widget, "CENTER " .. stage, beforeStr, wroteStr, posSrc)
     return true
 end
 
-local function applyZoom(widget, px, py)
-    if not defaultDragX then
-        local d = prop(widget, "AdditionalDragOffset")
-        if not d or not d.X or not d.Y then return end
-        defaultDragX, defaultDragY = d.X, d.Y
+local function isWidgetReady(widget)
+    local okV, v = callFn(widget, "GetIsPaintSpaceGeometryValid")
+    return okV and v == true
+end
+
+local function wasOverwritten(slider, mapSlot, alignX, alignY)
+    local slVal = getSliderZoom(slider)
+    if slVal and math.abs(slVal - TARGET_ZOOM) > 0.005 then
+        return true
+    end
+    local ax, ay = getSlotAlignment(mapSlot)
+    if ax and ay and (math.abs(ax - alignX) > 0.001 or math.abs(ay - alignY) > 0.001) then
+        return true
+    end
+    return false
+end
+
+local function applyZoom(widget, px, py, posSrc)
+    if not defaultDragAllowanceX then
+        local dragAllowance = prop(widget, "AdditionalDragOffset")
+        if not dragAllowance or not dragAllowance.X or not dragAllowance.Y then return end
+        defaultDragAllowanceX, defaultDragAllowanceY = dragAllowance.X, dragAllowance.Y
     end
 
     local ow, oh
     local okOrig, origSize = callFn(widget, "GetOriginalMapSize")
     if okOrig and origSize ~= nil then
         pcall(function()
-            local u = unwrap(origSize)
-            ow, oh = u.X, u.Y
+            local unwrappedValue = unwrap(origSize)
+            ow, oh = unwrappedValue.X, unwrappedValue.Y
         end)
     end
     if not (ow and oh and ow > 0 and oh > 0) then return end
 
-    local sl = prop(widget, "ZoomSliderSmooth")
-    local slider = prop(sl, "Slider")
-    local slot = prop(widget, "CachedMapSlot")
-    if not (isValid(sl) and isValid(slider) and isValid(slot)) then return end
+    local slider = prop(widget, "ZoomSliderSmooth")
+    local mapSlot = prop(widget, "CachedMapSlot")
+    if not (isValid(slider) and isValid(mapSlot)) then return end
 
-    local dragX = REF_HALF_W - math.min(px * TARGET_ZOOM, (ow - px) * TARGET_ZOOM)
-    local dragY = REF_HALF_H - math.min(py * TARGET_ZOOM, (oh - py) * TARGET_ZOOM)
-    local restoreX = math.max(defaultDragX, dragX)
-    local restoreY = math.max(defaultDragY, dragY)
+    local dragAllowanceX = SCREEN_CENTER_X - math.min(px * TARGET_ZOOM, (ow - px) * TARGET_ZOOM)
+    local dragAllowanceY = SCREEN_CENTER_Y - math.min(py * TARGET_ZOOM, (oh - py) * TARGET_ZOOM)
+    local restoreDragAllowanceX = math.max(defaultDragAllowanceX, dragAllowanceX)
+    local restoreDragAllowanceY = math.max(defaultDragAllowanceY, dragAllowanceY)
     local alignX, alignY = px / ow, py / oh
 
-    if not writeCentering(widget, slider, slot, "Immediate", dragX, dragY, alignX, alignY) then return end
+    if not applyZoomAndCenter(widget, slider, mapSlot, "Immediate", dragAllowanceX, dragAllowanceY, alignX, alignY, px, py, posSrc) then return end
     shouldApplyZoom = false
     local seq = zoomSeq
 
-    local okValid, valid = callFn(widget, "GetIsPaintSpaceGeometryValid")
-    if okValid and valid == true then
-        scheduleRestoreDrag(widget, seq, restoreX, restoreY)
+    if isWidgetReady(widget) then
+        scheduleRestoreDrag(widget, slider, mapSlot, seq, restoreDragAllowanceX, restoreDragAllowanceY, posSrc)
         return
     end
 
@@ -296,18 +414,19 @@ local function applyZoom(widget, px, py)
                 busy = false
                 return
             end
-            local okV, v = callFn(widget, "GetIsPaintSpaceGeometryValid")
-            if okV and v == true then
+            if isWidgetReady(widget) then
                 geomDone = true
-                writeCentering(widget, slider, slot, "GeomValid", dragX, dragY, alignX, alignY)
-                scheduleRestoreDrag(widget, seq, restoreX, restoreY)
+                scheduleRestoreDrag(widget, slider, mapSlot, seq, restoreDragAllowanceX, restoreDragAllowanceY, posSrc)
                 busy = false
                 return
+            end
+            if wasOverwritten(slider, mapSlot, alignX, alignY) then
+                applyZoomAndCenter(widget, slider, mapSlot, "Override", dragAllowanceX, dragAllowanceY, alignX, alignY, px, py, posSrc)
             end
             tries = tries + 1
             if tries >= 180 then
                 geomDone = true
-                log("[CENTER GeomValid] FAILED: timeout")
+                log("GeomValid timeout")
             end
             busy = false
         end)
@@ -316,21 +435,19 @@ local function applyZoom(widget, px, py)
 end
 
 local function onMenuActivated(ctx)
-    local qm = unwrap(ctx)
-    if not isValid(qm) then return end
-    activeMenu = qm
+    local questMenu = unwrap(ctx)
+    if not isValid(questMenu) then return end
+    activeMenu = questMenu
     zoomSeq = zoomSeq + 1
     local page = pendingPage
     pendingPage = nil
     local cur = getCurrentMapPage()
     if page == nil then
         shouldApplyZoom = (cur ~= PAGE_LOCAL)
-        log(("MenuActivated curPage=%s (not opened by map key, leaving unchanged)"):format(tostring(cur)))
         return
     end
     shouldApplyZoom = (page == PAGE_WORLD)
-    log(("MenuActivated targetPage=%d curPage=%s"):format(page, tostring(cur)))
-    switchPage(qm, page, "MenuActivated")
+    switchPage(questMenu, page)
 end
 
 local function onMapFocus(context)
@@ -339,102 +456,79 @@ local function onMapFocus(context)
     local full = safeFullName(widget)
     if not full or not full:find("WorldMapPage", 1, true) then return end
 
-    if not shouldApplyZoom then
-        log("WorldMapPage focused; skipping zoom because shouldApplyZoom is false")
-        return
+    if isValid(activeMenu) then
+        local menuName = safeFName(activeMenu)
+        if menuName and not full:find(menuName, 1, true) then return end
     end
 
-    local px, py
-    pcall(function()
-        local p = widget.PlayerIcon.Position
-        px, py = p.X, p.Y
-    end)
+    if not shouldApplyZoom then return end
 
-    if px and py and (px ~= 0 or py ~= 0) then
-        applyZoom(widget, px, py)
-        return
-    end
-
-    log("WorldMapPage focused with P=(0.0,0.0); waiting for PlayerIcon")
-    local seq = zoomSeq
-    local tries = 0
-    local busy = false
-    local done = false
-    LoopAsync(16, function()
-        if done or seq ~= zoomSeq or not shouldApplyZoom then return true end
-        if busy then return false end
-        busy = true
-        ExecuteInGameThread(function()
-            if done or seq ~= zoomSeq or not shouldApplyZoom or not isValid(widget) or not mapOpenState() then
-                done = true
-                busy = false
-                return
-            end
-            local wx, wy
+    local px, py, posSrc
+    if not needsWorldPos then
+        local pIcon = prop(widget, "PlayerIcon")
+        if isValid(pIcon) then
             pcall(function()
-                local p = widget.PlayerIcon.Position
-                wx, wy = p.X, p.Y
+                local pos = pIcon.Position
+                if pos and pos.X and pos.Y and (pos.X ~= 0 or pos.Y ~= 0) then
+                    px, py = pos.X, pos.Y
+                    posSrc = "icon"
+                end
             end)
-            if wx and wy and (wx ~= 0 or wy ~= 0) then
-                done = true
-                applyZoom(widget, wx, wy)
-                busy = false
-                return
-            end
-            tries = tries + 1
-            if tries >= 60 then
-                done = true
-                shouldApplyZoom = false
-                log("OPEN aborted: PlayerIcon stayed (0.0,0.0)")
-            end
-            busy = false
+        end
+    end
+
+    if not (px and py) then
+        local wx, wy
+        pcall(function()
+            local worldPos = unwrap(widget:GetPlayerPosition())
+            wx, wy = worldPos.X, worldPos.Y
         end)
-        return done
-    end)
+
+        if not (wx and wy and (wx ~= 0 or wy ~= 0)) then
+            shouldApplyZoom = false
+            log("OPEN aborted: GetPlayerPosition returned (0.0,0.0)")
+            return
+        end
+
+        px = wx * WORLD_TO_MAP_SCALE_X + WORLD_TO_MAP_OFFSET_X
+        py = wy * WORLD_TO_MAP_SCALE_Y + WORLD_TO_MAP_OFFSET_Y
+        posSrc = "world"
+    end
+
+    needsWorldPos = false
+    applyZoom(widget, px, py, posSrc)
 end
 
-local function onKeyDown(slot)
+local function onKeyDown(keyEntry)
     pendingPage = nil
-    local openAtDown = mapOpenState()
+    local openAtDown = isMapOpen()
+    log(("KeyDown open=%s"):format(tostring(openAtDown)))
 
     if openAtDown and getCurrentMapPage() == PAGE_LOCAL then
-        heldKey = { slot = slot, openAtDown = true, longFired = true }
-        closeMap("KeyDown", slot)
+        heldKey = nil
+        ignoreUntilRelease = true
+        closeMap()
         return
     end
 
-    heldKey = { slot = slot, openAtDown = openAtDown, longFired = false, downTime = os.clock() }
-    log(("KeyDown (%s) open=%s"):format(slot.name, tostring(openAtDown)))
+    heldKey = { keyEntry = keyEntry, openAtDown = openAtDown, downTime = os.clock() }
 end
 
-local function onKeyUp(slot)
+local function onKeyUp()
     local state = heldKey
     heldKey = nil
-    if not state or state.longFired then
-        log(("KeyUp (%s) after long/immediate"):format(slot.name))
-        return
-    end
+    if not state then return end
 
     if state.openAtDown then
-        closeMap("KeyUp", slot)
+        closeMap()
     else
         local targetPage = DEFAULT_LOCAL and PAGE_LOCAL or PAGE_WORLD
-        log(("KeyUp (%s) tap from game -> page %d"):format(slot.name, targetPage))
         openMap(targetPage, "TapOpen")
     end
 end
 
-local function startKeyPolling()
-    local slots = {}
-    local names = {}
+local function startKeyWatcher()
     local lastPC = nil
-    for _, fkey in ipairs(config.mapKeybinds) do
-        local name = fkey.KeyName:ToString()
-        table.insert(slots, { fkey = fkey, name = name, prevDown = false })
-        table.insert(names, name)
-    end
-    log("Watching config.mapKeybinds: " .. table.concat(names, ", "))
-
     LoopAsync(20, function()
         ExecuteInGameThread(function()
             local pc = getPC()
@@ -443,27 +537,35 @@ local function startKeyPolling()
             if pc ~= lastPC then
                 lastPC = pc
                 resetState(false)
-                for i = 1, #slots do
-                    local slot = slots[i]
-                    local okDown, down = pcall(pc.IsInputKeyDown, pc, slot.fkey)
-                    slot.prevDown = (okDown and down == true)
+                setupModIMC()
+                for i = 1, #boundKeys do
+                    local keyEntry = boundKeys[i]
+                    keyEntry.prevDown = isKeyDown(pc, keyEntry)
+                end
+                return
+            end
+
+            if ignoreUntilRelease then
+                if not isAnyBoundKeyDown(pc) then
+                    ignoreUntilRelease = false
+                    for i = 1, #boundKeys do boundKeys[i].prevDown = false end
                 end
                 return
             end
 
             if heldKey then
-                local slot = heldKey.slot
-                local okDown, down = pcall(pc.IsInputKeyDown, pc, slot.fkey)
-                if not (okDown and down == true) then
-                    slot.prevDown = false
-                    onKeyUp(slot)
+                if not isKeyDown(pc, heldKey.keyEntry) then
+                    heldKey.keyEntry.prevDown = false
+                    onKeyUp()
                     return
                 end
-                if not heldKey.longFired and (os.clock() - heldKey.downTime) * 1000 >= LONG_PRESS_MS then
-                    heldKey.longFired = true
-                    log(("LongPress (%s %dms) open=%s -> LocalMap"):format(slot.name, LONG_PRESS_MS, tostring(heldKey.openAtDown)))
-                    if heldKey.openAtDown and isValid(activeMenu) then
-                        switchPage(activeMenu, PAGE_LOCAL, "LongPress")
+                if (os.clock() - heldKey.downTime) * 1000 >= LONG_PRESS_MS then
+                    local openAtDown = heldKey.openAtDown
+                    heldKey = nil
+                    ignoreUntilRelease = true
+                    if openAtDown and isValid(activeMenu) then
+                        log("LongPress")
+                        switchPage(activeMenu, PAGE_LOCAL)
                     else
                         openMap(PAGE_LOCAL, "LongPress")
                     end
@@ -471,14 +573,13 @@ local function startKeyPolling()
                 return
             end
 
-            for i = 1, #slots do
-                local slot = slots[i]
-                local okDown, down = pcall(pc.IsInputKeyDown, pc, slot.fkey)
-                local isDown = (okDown and down == true)
-                local wasDown = slot.prevDown
-                slot.prevDown = isDown
+            for i = 1, #boundKeys do
+                local keyEntry = boundKeys[i]
+                local isDown = isKeyDown(pc, keyEntry)
+                local wasDown = keyEntry.prevDown
+                keyEntry.prevDown = isDown
                 if isDown and not wasDown then
-                    onKeyDown(slot)
+                    onKeyDown(keyEntry)
                     return
                 end
             end
@@ -488,17 +589,29 @@ local function startKeyPolling()
 end
 
 LoopAsync(500, function()
-    local page = FindFirstOf("WBP_Modern_MapPage_C")
-    if not isValid(page) then return false end
-
-    if not hooked then
-        hooked = true
-        local okFocus = pcall(RegisterHook, HOOK_WIDGET_FOCUS, function(ctx) onMapFocus(ctx) end)
-        pcall(RegisterHook, HOOK_MENU_ACTIVATED, function(ctx) onMenuActivated(ctx) end)
-        pcall(RegisterHook, HOOK_FADE_TO_GAME, function() resetState(true) end)
-        unbindAllMapKeys("v1.01")
-        startKeyPolling()
-        log(okFocus and ("loaded (zoom=%.2f, longPress=%dms)"):format(TARGET_ZOOM, LONG_PRESS_MS) or "FAILED OnFocus hook")
+    if not isWatcherStarted then
+        local page = FindFirstOf("WBP_Modern_MapPage_C")
+        if not isValid(page) then return false end
+        isWatcherStarted = true
+        startKeyWatcher()
     end
-    return true
+
+    if not isFocusHooked and isValid(StaticFindObject(HOOK_WIDGET_FOCUS)) then
+        local okFocus = pcall(RegisterHook, HOOK_WIDGET_FOCUS, function(ctx) onMapFocus(ctx) end)
+        if okFocus then isFocusHooked = true end
+    end
+    if not isMenuHooked and isValid(StaticFindObject(HOOK_MENU_ACTIVATED)) then
+        local okMenu = pcall(RegisterHook, HOOK_MENU_ACTIVATED, function(ctx) onMenuActivated(ctx) end)
+        if okMenu then isMenuHooked = true end
+    end
+    if not isFadeHooked and isValid(StaticFindObject(HOOK_FADE_TO_GAME)) then
+        local okFade = pcall(RegisterHook, HOOK_FADE_TO_GAME, function() resetState(true) end)
+        if okFade then isFadeHooked = true end
+    end
+
+    if isFocusHooked and isMenuHooked and isFadeHooked then
+        log(("loaded v1.02 (TARGET_ZOOM=%.2f, LONG_PRESS_MS=%dms)"):format(TARGET_ZOOM, LONG_PRESS_MS))
+        return true
+    end
+    return false
 end)
